@@ -1,304 +1,401 @@
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import Optional
-import numpy as np
-import pandas as pd
-from sklearn.ensemble import IsolationForest
-from sklearn.preprocessing import StandardScaler
-import pickle
-import os
-import uvicorn
-import logging
+# BankGuard AI — Spring Boot Backend
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("bankguard-ml")
+## File: src/main/java/com/bankguard/Application.java
+```java
+package com.bankguard;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
-app = FastAPI(title="BankGuard ML Service", version="1.0.0")
+@SpringBootApplication
+@EnableScheduling
+public class Application {
+    public static void main(String[] args) {
+        SpringApplication.run(Application.class, args);
+    }
+}
+```
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+## File: src/main/java/com/bankguard/model/User.java
+```java
+package com.bankguard.model;
+import jakarta.persistence.*;
+import java.time.LocalDateTime;
 
-# ─── REQUEST / RESPONSE MODELS ────────────────────────────────────────────────
+@Entity
+@Table(name = "users")
+public class User {
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+    private String username;
+    private String fullName;
+    private String role;
+    private String department;
+    private String email;
+    private boolean blocked;
+    private int riskScore;
+    private LocalDateTime lastLogin;
+    private LocalDateTime createdAt;
+    // getters/setters omitted for brevity
+}
+```
 
-class ActivityPayload(BaseModel):
-    user_id: str
-    hour: int                     # 0-23
-    tx_amount: float              # INR
-    downloads: int                # files downloaded
-    failed_logins: int
-    geo_anomaly: bool
-    session_duration_min: Optional[float] = 30.0
-    privilege_events: Optional[int] = 0
-    table_access_count: Optional[int] = 1
+## File: src/main/java/com/bankguard/model/ActivityLog.java
+```java
+package com.bankguard.model;
+import jakarta.persistence.*;
+import java.time.LocalDateTime;
 
-class AnomalyResult(BaseModel):
-    user_id: str
-    risk_score: int               # 0–100
-    anomaly: bool
-    risk_level: str               # LOW | MEDIUM | HIGH
-    flags: list[str]
-    isolation_score: float
+@Entity
+@Table(name = "activity_logs")
+public class ActivityLog {
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+    @ManyToOne @JoinColumn(name = "user_id")
+    private User user;
+    private String actionType;    // LOGIN, QUERY, DOWNLOAD, EXPORT...
+    private String resource;      // table/file accessed
+    private String ipAddress;
+    private String sessionId;
+    private LocalDateTime timestamp;
+    private boolean flagged;
+    // getters/setters
+}
+```
 
-class ModelStatus(BaseModel):
-    status: str
-    model_version: str
-    training_samples: int
-    contamination: float
-    features: list[str]
+## File: src/main/java/com/bankguard/model/Alert.java
+```java
+package com.bankguard.model;
+import jakarta.persistence.*;
+import java.time.LocalDateTime;
 
-# ─── MODEL MANAGER ────────────────────────────────────────────────────────────
+@Entity
+@Table(name = "alerts")
+public class Alert {
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+    @ManyToOne @JoinColumn(name = "user_id")
+    private User user;
+    private String alertType;    // CRITICAL, HIGH, MEDIUM, LOW
+    private String riskLevel;
+    private String message;
+    private String description;
+    private boolean resolved;
+    private LocalDateTime createdAt;
+    // getters/setters
+}
+```
 
-MODEL_PATH = "models/isolation_forest.pkl"
-SCALER_PATH = "models/scaler.pkl"
+## File: src/main/java/com/bankguard/model/Transaction.java
+```java
+package com.bankguard.model;
+import jakarta.persistence.*;
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
 
-FEATURES = [
-    "hour_sin", "hour_cos",          # cyclical time encoding
-    "tx_amount_log",                  # log-scaled transaction amount
-    "downloads_log",                  # log-scaled downloads
-    "failed_logins",
-    "geo_anomaly",
-    "session_duration_min",
-    "privilege_events",
-    "table_access_count",
-]
+@Entity
+@Table(name = "transactions")
+public class Transaction {
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+    @ManyToOne @JoinColumn(name = "user_id")
+    private User user;
+    private BigDecimal amount;
+    private String type;           // DEBIT, CREDIT, TRANSFER
+    private String beneficiary;
+    private String channel;        // NEFT, RTGS, IMPS, UPI
+    private boolean flagged;
+    private int riskScore;
+    private LocalDateTime timestamp;
+    // getters/setters
+}
+```
 
-clf: Optional[IsolationForest] = None
-scaler: Optional[StandardScaler] = None
+## File: src/main/java/com/bankguard/model/Honeytoken.java
+```java
+package com.bankguard.model;
+import jakarta.persistence.*;
+import java.time.LocalDateTime;
 
+@Entity
+@Table(name = "honeytokens")
+public class Honeytoken {
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+    private String tokenId;       // e.g. TK-PHANTOM-001
+    private String resourceName;
+    private String type;          // CUSTOMER_RECORD, LOAN_DOC, ENCRYPTION_KEY
+    private boolean triggered;
+    @ManyToOne @JoinColumn(name = "accessed_by")
+    private User accessedBy;
+    private LocalDateTime accessTimestamp;
+    private LocalDateTime plantedAt;
+    // getters/setters
+}
+```
 
-def preprocess(payload: ActivityPayload) -> np.ndarray:
-    """Feature engineering — converts raw activity to ML feature vector."""
-    hour_sin = np.sin(2 * np.pi * payload.hour / 24)
-    hour_cos = np.cos(2 * np.pi * payload.hour / 24)
-    tx_log = np.log1p(payload.tx_amount)
-    dl_log = np.log1p(payload.downloads)
-    features = np.array([[
-        hour_sin,
-        hour_cos,
-        tx_log,
-        dl_log,
-        payload.failed_logins,
-        float(payload.geo_anomaly),
-        payload.session_duration_min or 30.0,
-        payload.privilege_events or 0,
-        payload.table_access_count or 1,
-    ]])
-    return features
+## File: src/main/java/com/bankguard/controller/ActivityController.java
+```java
+package com.bankguard.controller;
+import com.bankguard.dto.ActivityIngestionRequest;
+import com.bankguard.dto.AnomalyResponse;
+import com.bankguard.service.ActivityService;
+import com.bankguard.service.MLClientService;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
 
+@RestController
+@RequestMapping("/api/v1/activity")
+@CrossOrigin(origins = "*")
+public class ActivityController {
+    private final ActivityService activityService;
+    private final MLClientService mlClientService;
 
-def score_to_risk(isolation_score: float, payload: ActivityPayload) -> tuple[int, list[str]]:
-    """
-    Converts Isolation Forest score (-1 to 1, where more negative = more anomalous)
-    to 0–100 risk score with explainability flags.
-    """
-    # Normalize: IsolationForest scores typically range from ~-0.5 to 0.5
-    # More negative = more anomalous
-    normalized = max(0, min(1, (-isolation_score + 0.5) / 1.0))
-    base_score = int(normalized * 60)
+    public ActivityController(ActivityService activityService, MLClientService mlClientService) {
+        this.activityService = activityService;
+        this.mlClientService = mlClientService;
+    }
 
-    flags = []
-    bonus = 0
+    @PostMapping("/ingest")
+    public ResponseEntity<AnomalyResponse> ingestActivity(@RequestBody ActivityIngestionRequest request) {
+        activityService.log(request);
+        AnomalyResponse result = mlClientService.detectAnomaly(request);
+        if (result.isAnomaly()) {
+            activityService.raiseAlert(request, result);
+        }
+        return ResponseEntity.ok(result);
+    }
+}
+```
 
-    if payload.hour < 6 or payload.hour > 22:
-        flags.append("OFF_HOURS_ACCESS")
-        bonus += 15
+## File: src/main/java/com/bankguard/controller/AlertController.java
+```java
+package com.bankguard.controller;
+import com.bankguard.model.Alert;
+import com.bankguard.repository.AlertRepository;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.web.bind.annotation.*;
 
-    if payload.tx_amount > 5_000_000:
-        flags.append("HIGH_VALUE_TRANSACTION")
-        bonus += 20
-    elif payload.tx_amount > 1_000_000:
-        flags.append("ELEVATED_TRANSACTION")
-        bonus += 10
+@RestController
+@RequestMapping("/api/v1/alerts")
+@CrossOrigin(origins = "*")
+public class AlertController {
+    private final AlertRepository alertRepo;
+    public AlertController(AlertRepository alertRepo) { this.alertRepo = alertRepo; }
 
-    if payload.downloads > 1000:
-        flags.append("BULK_DATA_DOWNLOAD")
-        bonus += 18
-    elif payload.downloads > 200:
-        flags.append("ABOVE_NORMAL_DOWNLOAD")
-        bonus += 8
+    @GetMapping
+    public Page<Alert> getAllAlerts(Pageable pageable) {
+        return alertRepo.findAllByOrderByCreatedAtDesc(pageable);
+    }
 
-    if payload.failed_logins > 5:
-        flags.append("REPEATED_AUTH_FAILURE")
-        bonus += 15
-    elif payload.failed_logins > 2:
-        flags.append("MULTIPLE_AUTH_FAILURES")
-        bonus += 8
+    @GetMapping("/critical")
+    public java.util.List<Alert> getCritical() {
+        return alertRepo.findByAlertTypeOrderByCreatedAtDesc("CRITICAL");
+    }
 
-    if payload.geo_anomaly:
-        flags.append("GEO_LOCATION_ANOMALY")
-        bonus += 12
+    @PutMapping("/{id}/resolve")
+    public Alert resolve(@PathVariable Long id) {
+        Alert a = alertRepo.findById(id).orElseThrow();
+        a.setResolved(true);
+        return alertRepo.save(a);
+    }
+}
+```
 
-    if (payload.privilege_events or 0) > 3:
-        flags.append("EXCESSIVE_PRIVILEGE_USE")
-        bonus += 10
+## File: src/main/java/com/bankguard/controller/UserController.java
+```java
+package com.bankguard.controller;
+import com.bankguard.model.User;
+import com.bankguard.repository.UserRepository;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
 
-    if (payload.table_access_count or 1) > 100:
-        flags.append("SUSPICIOUS_TABLE_SCANNING")
-        bonus += 12
+@RestController
+@RequestMapping("/api/v1/users")
+@CrossOrigin(origins = "*")
+public class UserController {
+    private final UserRepository userRepo;
+    public UserController(UserRepository userRepo) { this.userRepo = userRepo; }
 
-    risk_score = min(100, base_score + bonus)
-    return risk_score, flags
+    @GetMapping
+    public java.util.List<User> all() { return userRepo.findAll(); }
 
+    @GetMapping("/{id}/risk-score")
+    public ResponseEntity<?> riskScore(@PathVariable Long id) {
+        return userRepo.findById(id)
+            .map(u -> ResponseEntity.ok(java.util.Map.of("userId", id, "riskScore", u.getRiskScore())))
+            .orElse(ResponseEntity.notFound().build());
+    }
 
-def train_model():
-    """
-    Train Isolation Forest on synthetic banking behavioral baseline.
-    In production, replace with historical labeled data from MySQL.
-    """
-    global clf, scaler
-    np.random.seed(42)
-    n = 10000
+    @PutMapping("/{id}/block")
+    public ResponseEntity<User> block(@PathVariable Long id) {
+        User u = userRepo.findById(id).orElseThrow();
+        u.setBlocked(true);
+        return ResponseEntity.ok(userRepo.save(u));
+    }
+}
+```
 
-    # Normal user behavior distribution
-    hours = np.random.normal(12, 3, n).clip(6, 22)
-    tx_amounts = np.random.lognormal(10, 1.5, n).clip(100, 500_000)
-    downloads = np.random.exponential(50, n).clip(0, 200)
-    failed = np.random.poisson(0.5, n).clip(0, 3)
-    geo = np.zeros(n)
-    session_dur = np.random.normal(90, 30, n).clip(5, 240)
-    priv_events = np.random.poisson(1, n).clip(0, 5)
-    table_access = np.random.poisson(20, n).clip(1, 80)
+## File: src/main/java/com/bankguard/controller/DashboardController.java
+```java
+package com.bankguard.controller;
+import com.bankguard.repository.*;
+import org.springframework.web.bind.annotation.*;
+import java.util.Map;
 
-    # Inject 5% anomalies
-    anomaly_idx = np.random.choice(n, int(n * 0.05), replace=False)
-    hours[anomaly_idx] = np.random.uniform(0, 5, len(anomaly_idx))
-    tx_amounts[anomaly_idx] = np.random.uniform(5_000_000, 50_000_000, len(anomaly_idx))
-    downloads[anomaly_idx] = np.random.uniform(1000, 10000, len(anomaly_idx))
-    failed[anomaly_idx] = np.random.randint(5, 15, len(anomaly_idx))
-    geo[anomaly_idx] = 1
+@RestController
+@RequestMapping("/api/v1/dashboard")
+@CrossOrigin(origins = "*")
+public class DashboardController {
+    private final AlertRepository alertRepo;
+    private final UserRepository userRepo;
+    private final TransactionRepository txRepo;
+    private final HoneytokenRepository htRepo;
 
-    hour_sin = np.sin(2 * np.pi * hours / 24)
-    hour_cos = np.cos(2 * np.pi * hours / 24)
-    tx_log = np.log1p(tx_amounts)
-    dl_log = np.log1p(downloads)
+    public DashboardController(AlertRepository a, UserRepository u, TransactionRepository t, HoneytokenRepository h) {
+        this.alertRepo = a; this.userRepo = u; this.txRepo = t; this.htRepo = h;
+    }
 
-    X = np.column_stack([hour_sin, hour_cos, tx_log, dl_log, failed, geo, session_dur, priv_events, table_access])
+    @GetMapping("/analytics")
+    public Map<String, Object> analytics() {
+        return Map.of(
+            "totalUsers", userRepo.count(),
+            "blockedUsers", userRepo.countByBlocked(true),
+            "criticalAlerts", alertRepo.countByAlertType("CRITICAL"),
+            "highAlerts", alertRepo.countByAlertType("HIGH"),
+            "totalTransactions", txRepo.count(),
+            "flaggedTransactions", txRepo.countByFlagged(true),
+            "honeytokensTriggered", htRepo.countByTriggered(true)
+        );
+    }
+}
+```
 
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X)
+## File: src/main/java/com/bankguard/controller/HoneytokenController.java
+```java
+package com.bankguard.controller;
+import com.bankguard.model.Honeytoken;
+import com.bankguard.service.HoneytokenService;
+import org.springframework.web.bind.annotation.*;
 
-    clf = IsolationForest(
-        n_estimators=100,
-        contamination=0.05,
-        max_samples="auto",
-        random_state=42,
-        n_jobs=-1
-    )
-    clf.fit(X_scaled)
+@RestController
+@RequestMapping("/api/v1/honeytokens")
+@CrossOrigin(origins = "*")
+public class HoneytokenController {
+    private final HoneytokenService honeytokenService;
+    public HoneytokenController(HoneytokenService hs) { this.honeytokenService = hs; }
 
-    os.makedirs("models", exist_ok=True)
-    with open(MODEL_PATH, "wb") as f:
-        pickle.dump(clf, f)
-    with open(SCALER_PATH, "wb") as f:
-        pickle.dump(scaler, f)
+    @GetMapping
+    public java.util.List<Honeytoken> all() { return honeytokenService.getAll(); }
 
-    logger.info(f"Model trained on {n} samples. Anomaly contamination: 5%")
+    @PostMapping("/trigger")
+    public Honeytoken trigger(@RequestBody java.util.Map<String, Object> payload) {
+        String tokenId = (String) payload.get("tokenId");
+        Long userId = Long.valueOf(payload.get("userId").toString());
+        return honeytokenService.triggerHoneytoken(tokenId, userId);
+    }
+}
+```
 
+## File: src/main/java/com/bankguard/service/MLClientService.java
+```java
+package com.bankguard.service;
+import com.bankguard.dto.ActivityIngestionRequest;
+import com.bankguard.dto.AnomalyResponse;
+import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestTemplate;
 
-def load_or_train():
-    global clf, scaler
-    if os.path.exists(MODEL_PATH) and os.path.exists(SCALER_PATH):
-        with open(MODEL_PATH, "rb") as f:
-            clf = pickle.load(f)
-        with open(SCALER_PATH, "rb") as f:
-            scaler = pickle.load(f)
-        logger.info("Model loaded from disk.")
-    else:
-        logger.info("No saved model found. Training new Isolation Forest...")
-        train_model()
+@Service
+public class MLClientService {
+    private final RestTemplate rest = new RestTemplate();
+    private static final String ML_URL = "http://ml-service:8000/detect";
 
+    public AnomalyResponse detectAnomaly(ActivityIngestionRequest req) {
+        try {
+            return rest.postForObject(ML_URL, req, AnomalyResponse.class);
+        } catch (Exception e) {
+            // Fallback: rule-based heuristic
+            AnomalyResponse fallback = new AnomalyResponse();
+            fallback.setRiskScore(req.getHour() < 6 || req.getHour() > 21 ? 75 : 15);
+            fallback.setAnomaly(fallback.getRiskScore() > 50);
+            fallback.setRiskLevel(fallback.getRiskScore() >= 80 ? "HIGH" : fallback.getRiskScore() >= 50 ? "MEDIUM" : "LOW");
+            return fallback;
+        }
+    }
+}
+```
 
-# ─── STARTUP ─────────────────────────────────────────────────────────────────
+## File: src/main/java/com/bankguard/websocket/AlertWebSocketHandler.java
+```java
+package com.bankguard.websocket;
+import org.springframework.stereotype.Component;
+import org.springframework.web.socket.*;
+import org.springframework.web.socket.handler.TextWebSocketHandler;
+import java.util.concurrent.CopyOnWriteArrayList;
 
-@app.on_event("startup")
-def startup_event():
-    load_or_train()
+@Component
+public class AlertWebSocketHandler extends TextWebSocketHandler {
+    private final CopyOnWriteArrayList<WebSocketSession> sessions = new CopyOnWriteArrayList<>();
 
-# ─── API ENDPOINTS ────────────────────────────────────────────────────────────
+    @Override
+    public void afterConnectionEstablished(WebSocketSession session) {
+        sessions.add(session);
+    }
 
-@app.post("/detect", response_model=AnomalyResult)
-def detect_anomaly(payload: ActivityPayload):
-    """
-    Main anomaly detection endpoint.
-    Accepts user activity data, runs Isolation Forest, returns risk score.
-    """
-    if clf is None or scaler is None:
-        raise HTTPException(500, "ML model not initialized")
+    @Override
+    public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
+        sessions.remove(session);
+    }
 
-    features = preprocess(payload)
-    features_scaled = scaler.transform(features)
+    public void broadcast(String message) {
+        sessions.forEach(s -> {
+            try { s.sendMessage(new TextMessage(message)); }
+            catch (Exception ignored) {}
+        });
+    }
+}
+```
 
-    # IsolationForest: -1 = anomaly, 1 = normal
-    prediction = clf.predict(features_scaled)[0]
-    iso_score = clf.score_samples(features_scaled)[0]  # raw contamination score
+## File: src/main/resources/application.properties
+```properties
+spring.datasource.url=jdbc:mysql://localhost:3306/bankguard_db
+spring.datasource.username=bankguard
+spring.datasource.password=BankGuard@2025
+spring.jpa.hibernate.ddl-auto=update
+spring.jpa.show-sql=false
+server.port=8080
+ml.service.url=http://ml-service:8000
+```
 
-    risk_score, flags = score_to_risk(iso_score, payload)
-    anomaly = prediction == -1 or risk_score > 50
-    risk_level = "HIGH" if risk_score >= 70 else "MEDIUM" if risk_score >= 40 else "LOW"
+## File: pom.xml (key dependencies)
+```xml
+<dependencies>
+  <dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-web</artifactId>
+  </dependency>
+  <dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-data-jpa</artifactId>
+  </dependency>
+  <dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-websocket</artifactId>
+  </dependency>
+  <dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-security</artifactId>
+  </dependency>
+  <dependency>
+    <groupId>com.mysql</groupId>
+    <artifactId>mysql-connector-j</artifactId>
+  </dependency>
+  <dependency>
+    <groupId>io.jsonwebtoken</groupId>
+    <artifactId>jjwt</artifactId>
+    <version>0.11.5</version>
+  </dependency>
+</dependencies>
+```
 
-    logger.info(f"User {payload.user_id} | Score: {risk_score} | Level: {risk_level} | Flags: {flags}")
-
-    return AnomalyResult(
-        user_id=payload.user_id,
-        risk_score=risk_score,
-        anomaly=anomaly,
-        risk_level=risk_level,
-        flags=flags,
-        isolation_score=round(float(iso_score), 4),
-    )
-
-
-@app.post("/retrain")
-def retrain():
-    """Retrain model (for use after adding new labeled data)."""
-    train_model()
-    return {"status": "success", "message": "Isolation Forest retrained"}
-
-
-@app.get("/model/status", response_model=ModelStatus)
-def model_status():
-    return ModelStatus(
-        status="ONLINE" if clf else "NOT_LOADED",
-        model_version="1.0.0",
-        training_samples=10000,
-        contamination=0.05,
-        features=FEATURES,
-    )
-
-
-@app.get("/health")
-def health():
-    return {"status": "ok", "model": "loaded" if clf else "unloaded"}
-
-
-# ─── SAMPLE DATASET GENERATOR ─────────────────────────────────────────────────
-
-@app.get("/generate-sample-data")
-def generate_sample_data():
-    """Generate realistic fake banking data for demo."""
-    np.random.seed(123)
-    users = [f"U{str(i).zfill(3)}" for i in range(1, 51)]
-    departments = ["IT", "Finance", "Audit", "Retail", "Operations", "Legal", "Risk"]
-    records = []
-    for i in range(200):
-        uid = np.random.choice(users)
-        is_anomaly = np.random.random() < 0.12
-        records.append({
-            "user_id": uid,
-            "hour": np.random.randint(0, 6) if is_anomaly else np.random.randint(8, 20),
-            "tx_amount": float(np.random.uniform(5_000_000, 50_000_000)) if is_anomaly else float(np.random.uniform(1000, 500_000)),
-            "downloads": int(np.random.randint(1000, 5000)) if is_anomaly else int(np.random.randint(0, 50)),
-            "failed_logins": int(np.random.randint(5, 15)) if is_anomaly else int(np.random.randint(0, 2)),
-            "geo_anomaly": is_anomaly and np.random.random() < 0.5,
-            "label": "ANOMALY" if is_anomaly else "NORMAL",
-        })
-    return {"count": len(records), "data": records[:20], "message": "Full 200-record dataset generated"}
-
-
-if __name__ == "__main__":
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
